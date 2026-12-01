@@ -9,6 +9,7 @@ import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultLoadControl
@@ -26,6 +27,8 @@ import com.google.common.util.concurrent.ListenableFuture
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
@@ -56,6 +59,7 @@ class PlaybackService : MediaSessionService() {
         const val CMD_PAUSE_TIMER = "PAUSE_TIMER"
         const val CMD_RESUME_TIMER = "RESUME_TIMER"
         const val CMD_CANCEL_TIMER = "CANCEL_TIMER"
+        const val CMD_TOGGLE_REPEAT = "TOGGLE_REPEAT"
     }
 
     private var mediaSession: MediaSession? = null
@@ -63,7 +67,10 @@ class PlaybackService : MediaSessionService() {
     private var equalizer: Equalizer? = null
     private var bassBoost: BassBoost? = null
     
-    private val serviceScope = CoroutineScope(Dispatchers.Main)
+    // Cancelled in onDestroy so the polling loops stop with the service.
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    // Short-lived persistence work (stats flush) that must outlive onDestroy.
+    private val persistScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var sleepTimerJob: Job? = null
     private var fadeOutJob: Job? = null
     private var remainingMsWhenPaused: Long = 0L
@@ -72,6 +79,8 @@ class PlaybackService : MediaSessionService() {
     private var isFadingOut = false
     private var targetVolume = 1.0f
     private var lastMediaId: String? = null
+    private var crossfadeAdvancing = false
+    private var consecutiveErrors = 0
 
     private var statsRepo: StatisticsRepository? = null
     private var dataStoreRepo: com.example.muplayer.repository.DataStoreRepository? = null
@@ -193,16 +202,27 @@ class PlaybackService : MediaSessionService() {
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 super.onIsPlayingChanged(isPlaying)
+                if (isPlaying) consecutiveErrors = 0
                 notifyWidgets()
             }
 
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
                 super.onMediaItemTransition(mediaItem, reason)
+                val advanced = crossfadeAdvancing
+                crossfadeAdvancing = false
+                // "Stop after this track" must pause once the playing track has finished.
+                if (isSleepTimerEndTrack.value && (advanced ||
+                        reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO ||
+                        reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT)
+                ) {
+                    player.pause()
+                    cancelSleepTimer()
+                }
                 notifyWidgets()
                 val newMediaId = mediaItem?.mediaId
                 if (newMediaId != lastMediaId) {
                     lastMediaId = newMediaId
-                    if (isCrossfadeEnabled.value && reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO && isFadingOut) {
+                    if (isCrossfadeEnabled.value && (advanced || reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) && isFadingOut) {
                         isFadingOut = false
                         crossfadeJob?.cancel()
                         crossfadeJob = serviceScope.launch {
@@ -220,6 +240,7 @@ class PlaybackService : MediaSessionService() {
                             }
                             player.volume = targetVolume
                             isFadingOut = false
+                            crossfadeJob = null
                         }
                     } else {
                         cancelCrossfade()
@@ -233,7 +254,7 @@ class PlaybackService : MediaSessionService() {
                 reason: Int
             ) {
                 super.onPositionDiscontinuity(oldPosition, newPosition, reason)
-                if (reason == Player.DISCONTINUITY_REASON_SEEK) {
+                if (reason == Player.DISCONTINUITY_REASON_SEEK && !crossfadeAdvancing) {
                     cancelCrossfade()
                 }
             }
@@ -241,6 +262,16 @@ class PlaybackService : MediaSessionService() {
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (isSleepTimerEndTrack.value && playbackState == Player.STATE_ENDED) {
                     cancelSleepTimer() // Clean up since track ended
+                }
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                // A missing/corrupt file must not stop the whole queue: skip to the next
+                // item, but give up once every item in the queue has failed in a row.
+                consecutiveErrors++
+                if (player.hasNextMediaItem() && consecutiveErrors < player.mediaItemCount) {
+                    player.seekToNextMediaItem()
+                    player.prepare()
                 }
             }
         })
@@ -288,7 +319,9 @@ class PlaybackService : MediaSessionService() {
     private fun startCrossfadeMonitor() {
         serviceScope.launch {
             while (true) {
-                delay(100)
+                val active = isCrossfadeEnabled.value && ::player.isInitialized && player.isPlaying
+                // Poll fast only while a crossfade can actually happen (battery).
+                delay(if (active) 100 else 1000)
                 if (!isCrossfadeEnabled.value || !::player.isInitialized || !player.isPlaying) {
                     continue
                 }
@@ -340,20 +373,30 @@ class PlaybackService : MediaSessionService() {
             }
 
             if (isFadingOut && player.isPlaying && (player.hasNextMediaItem() || player.repeatMode == Player.REPEAT_MODE_ALL)) {
+                crossfadeAdvancing = true
                 player.seekToNextMediaItem()
             }
         }
     }
 
     private fun cancelCrossfade() {
+        // Only restore volume if a fade was really in progress; otherwise this would
+        // overwrite the user's app volume on every track change.
+        val wasFading = isFadingOut || crossfadeJob != null
         crossfadeJob?.cancel()
         crossfadeJob = null
         isFadingOut = false
+        if (wasFading) restoreVolume()
+    }
+
+    private fun restoreVolume() {
         try {
             if (::player.isInitialized) {
                 player.volume = targetVolume
             }
-        } catch (_: Exception) {}
+        } catch (_: IllegalStateException) {
+            // Player already released.
+        }
     }
 
     private fun notifyWidgets() {
@@ -437,7 +480,7 @@ class PlaybackService : MediaSessionService() {
             val duration = sessionAccumulatedMs
             val counted = isCountedPlay
 
-            serviceScope.launch {
+            persistScope.launch {
                 statsRepo?.recordListeningSession(
                     trackId = id,
                     title = title,
@@ -454,6 +497,25 @@ class PlaybackService : MediaSessionService() {
     }
 
     private inner class CustomMediaSessionCallback : MediaSession.Callback {
+        override fun onConnect(
+            session: MediaSession,
+            controller: MediaSession.ControllerInfo
+        ): MediaSession.ConnectionResult {
+            // Without this, controllers (app UI + notification) are not allowed to send
+            // the custom commands below, so the sleep timer and repeat button did nothing.
+            val commands = MediaSession.ConnectionResult.DEFAULT_SESSION_COMMANDS.buildUpon()
+                .add(SessionCommand(CMD_START_TIMER, Bundle.EMPTY))
+                .add(SessionCommand(CMD_START_TIMER_END_TRACK, Bundle.EMPTY))
+                .add(SessionCommand(CMD_PAUSE_TIMER, Bundle.EMPTY))
+                .add(SessionCommand(CMD_RESUME_TIMER, Bundle.EMPTY))
+                .add(SessionCommand(CMD_CANCEL_TIMER, Bundle.EMPTY))
+                .add(SessionCommand(CMD_TOGGLE_REPEAT, Bundle.EMPTY))
+                .build()
+            return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
+                .setAvailableSessionCommands(commands)
+                .build()
+        }
+
         override fun onCustomCommand(
             session: MediaSession,
             controller: MediaSession.ControllerInfo,
@@ -479,6 +541,13 @@ class PlaybackService : MediaSessionService() {
                 CMD_CANCEL_TIMER -> {
                     cancelSleepTimer()
                 }
+                CMD_TOGGLE_REPEAT -> {
+                    player.repeatMode = when (player.repeatMode) {
+                        Player.REPEAT_MODE_OFF -> Player.REPEAT_MODE_ALL
+                        Player.REPEAT_MODE_ALL -> Player.REPEAT_MODE_ONE
+                        else -> Player.REPEAT_MODE_OFF
+                    }
+                }
             }
             return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
         }
@@ -503,6 +572,13 @@ class PlaybackService : MediaSessionService() {
             }
             sleepTimerRemaining.value = null
             player.pause()
+            // Undo the fade-out so the next manual play is not silent.
+            if (fadeOutJob != null) {
+                fadeOutJob?.cancel()
+                fadeOutJob = null
+                restoreVolume()
+            }
+            isSleepTimerPaused.value = false
         }
     }
     
@@ -533,7 +609,10 @@ class PlaybackService : MediaSessionService() {
         remainingMsWhenPaused = sleepTimerRemaining.value ?: 0L
         isSleepTimerPaused.value = true
         // Restore volume if paused during fade
-        player.volume = targetVolume
+        if (fadeOutJob != null) {
+            fadeOutJob = null
+            restoreVolume()
+        }
     }
     
     private fun resumeTimer() {
@@ -562,9 +641,11 @@ class PlaybackService : MediaSessionService() {
     private fun cancelSleepTimer() {
         sleepTimerJob?.cancel()
         sleepTimerJob = null
-        fadeOutJob?.cancel()
-        fadeOutJob = null
-        player.volume = targetVolume
+        if (fadeOutJob != null) {
+            fadeOutJob?.cancel()
+            fadeOutJob = null
+            restoreVolume()
+        }
         sleepTimerRemaining.value = null
         isSleepTimerEndTrack.value = false
         isSleepTimerPaused.value = false
@@ -581,6 +662,7 @@ class PlaybackService : MediaSessionService() {
         cancelCrossfade()
         equalizer?.release()
         bassBoost?.release()
+        serviceScope.cancel()
         mediaSession?.run {
             player.release()
             release()
