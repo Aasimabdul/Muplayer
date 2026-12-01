@@ -2,7 +2,8 @@ package com.example.muplayer.ui.screens
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -15,6 +16,8 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -172,9 +175,14 @@ fun PlaylistsScreen(viewModel: MusicViewModel) {
                 ) {
                     items(allPlaylists, key = { it.id }) { playlist ->
                         val isVirtual = playlist.id.startsWith("special_")
+                        val tracksOf = { playlist.trackIds.mapNotNull { id -> allTracks.find { it.id == id } } }
                         PlaylistItem(
                             playlist = playlist,
                             onClick = { selectedPlaylistId = playlist.id },
+                            onPlay = { viewModel.playTracks(tracksOf()) },
+                            onShuffle = { viewModel.playTracks(tracksOf(), shuffle = true) },
+                            onPlayNext = { viewModel.playNext(tracksOf()) },
+                            onAddToQueue = { viewModel.addToQueue(tracksOf()) },
                             onRename = { newName -> if (!isVirtual) viewModel.renamePlaylist(playlist.id, newName) },
                             onDelete = { if (!isVirtual) viewModel.deletePlaylist(playlist.id) },
                             isVirtual = isVirtual
@@ -222,6 +230,9 @@ fun PlaylistsScreen(viewModel: MusicViewModel) {
                     )
                 }
                 if (playlistTracks.isNotEmpty()) {
+                    IconButton(onClick = { viewModel.playTracks(playlistTracks, shuffle = true) }) {
+                        Icon(Icons.Filled.Shuffle, contentDescription = "Shuffle Play", tint = MaterialTheme.colorScheme.onBackground)
+                    }
                     IconButton(
                         onClick = { viewModel.playTrack(playlistTracks.first(), queue = playlistTracks) },
                         modifier = Modifier.size(48.dp).background(MaterialTheme.colorScheme.primary, RoundedCornerShape(24.dp))
@@ -246,7 +257,11 @@ fun PlaylistsScreen(viewModel: MusicViewModel) {
                             onClick = { viewModel.playTrack(track, queue = playlistTracks) },
                             onAddToPlaylist = { trackToAdd = track },
                             onEditTags = { trackToEdit = track },
-                            onRemoveFromPlaylist = { if (!isVirtual) viewModel.removeTrackFromPlaylist(playlist.id, track.id) }
+                            onPlayNext = { viewModel.playNext(listOf(track)) },
+                            onAddToQueue = { viewModel.addToQueue(listOf(track)) },
+                            onRemoveFromPlaylist = if (isVirtual) null else {
+                                { viewModel.removeTrackFromPlaylist(playlist.id, track.id) }
+                            }
                         )
                     }
                 }
@@ -256,9 +271,14 @@ fun PlaylistsScreen(viewModel: MusicViewModel) {
 }
 
 @Composable
+@OptIn(ExperimentalFoundationApi::class)
 fun PlaylistItem(
     playlist: Playlist,
     onClick: () -> Unit,
+    onPlay: () -> Unit,
+    onShuffle: () -> Unit,
+    onPlayNext: () -> Unit,
+    onAddToQueue: () -> Unit,
     onRename: (String) -> Unit,
     onDelete: () -> Unit,
     isVirtual: Boolean = false
@@ -266,6 +286,8 @@ fun PlaylistItem(
     var menuExpanded by remember { mutableStateOf(false) }
     var showRenameDialog by remember { mutableStateOf(false) }
     var showDeleteDialog by remember { mutableStateOf(false) }
+    val haptics = LocalHapticFeedback.current
+    val hasTracks = playlist.trackIds.isNotEmpty()
 
     if (showRenameDialog) {
         var renameText by remember { mutableStateOf(playlist.name) }
@@ -366,7 +388,14 @@ fun PlaylistItem(
             .fillMaxWidth()
             .padding(horizontal = 16.dp, vertical = 6.dp)
             .liquidGlass(RoundedCornerShape(16.dp))
-            .clickable { onClick() }
+            .combinedClickable(
+                onClick = onClick,
+                onLongClickLabel = "Show options",
+                onLongClick = {
+                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                    menuExpanded = true
+                }
+            )
             .padding(16.dp)
             .semantics { contentDescription = "Open playlist ${playlist.name}" },
         verticalAlignment = Alignment.CenterVertically
@@ -396,24 +425,32 @@ fun PlaylistItem(
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
-        if (!isVirtual) {
+        run {
             Box {
                 IconButton(onClick = { menuExpanded = true }) {
-                    Icon(Icons.Filled.MoreVert, contentDescription = "Options", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Icon(Icons.Filled.MoreVert, contentDescription = "Options for ${playlist.name}", tint = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 DropdownMenu(
                     expanded = menuExpanded,
                     onDismissRequest = { menuExpanded = false },
                     modifier = Modifier.background(MaterialTheme.colorScheme.surface)
                 ) {
-                    DropdownMenuItem(
-                        text = { Text("Rename") },
-                        onClick = { menuExpanded = false; showRenameDialog = true }
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Delete") },
-                        onClick = { menuExpanded = false; showDeleteDialog = true }
-                    )
+                    if (hasTracks) {
+                        DropdownMenuItem(text = { Text("Play") }, onClick = { menuExpanded = false; onPlay() })
+                        DropdownMenuItem(text = { Text("Shuffle") }, onClick = { menuExpanded = false; onShuffle() })
+                        DropdownMenuItem(text = { Text("Play Next") }, onClick = { menuExpanded = false; onPlayNext() })
+                        DropdownMenuItem(text = { Text("Add to Queue") }, onClick = { menuExpanded = false; onAddToQueue() })
+                    }
+                    if (!isVirtual) {
+                        DropdownMenuItem(
+                            text = { Text("Rename") },
+                            onClick = { menuExpanded = false; showRenameDialog = true }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Delete", color = MaterialTheme.colorScheme.error) },
+                            onClick = { menuExpanded = false; showDeleteDialog = true }
+                        )
+                    }
                 }
             }
         }

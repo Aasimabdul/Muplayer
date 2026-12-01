@@ -1,5 +1,9 @@
 package com.example.muplayer.ui.screens
 
+import android.app.Activity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
@@ -21,6 +25,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
@@ -66,7 +72,13 @@ fun LibraryScreen(
     var trackToAdd by remember { mutableStateOf<List<AudioTrack>?>(null) }
     var trackToEdit by remember { mutableStateOf<AudioTrack?>(null) }
     var selectedTracks by remember { mutableStateOf<Set<Long>>(emptySet()) }
-    var showDeleteConfirm by remember { mutableStateOf(false) }
+    var pendingDelete by remember { mutableStateOf<List<Long>?>(null) }
+
+    val deleteLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        viewModel.onDeleteConfirmed(result.resultCode == Activity.RESULT_OK)
+    }
 
     trackToAdd?.let { tracks ->
         AddToPlaylistDialog(tracks, viewModel, onDismiss = { trackToAdd = null; selectedTracks = emptySet() })
@@ -104,20 +116,28 @@ fun LibraryScreen(
     val coroutineScope = rememberCoroutineScope()
     val isSelectionMode = selectedTracks.isNotEmpty()
 
-    if (showDeleteConfirm) {
+    pendingDelete?.let { ids ->
+        val single = if (ids.size == 1) tracks.firstOrNull { it.id == ids[0] } else null
         AlertDialog(
-            onDismissRequest = { showDeleteConfirm = false },
-            title = { Text("Delete Tracks?") },
-            text = { Text("Are you sure you want to delete ${selectedTracks.size} tracks from your device? This cannot be undone.") },
+            onDismissRequest = { pendingDelete = null },
+            title = { Text(if (ids.size == 1) "Delete track?" else "Delete ${ids.size} tracks?") },
+            text = {
+                Text(
+                    (if (single != null) "\"${single.title}\" will be" else "${ids.size} tracks will be") +
+                        " permanently deleted from your device. This cannot be undone."
+                )
+            },
             confirmButton = {
-                TextButton(onClick = { 
-                    viewModel.deleteTracks(selectedTracks.toList())
+                TextButton(onClick = {
+                    viewModel.deleteTracks(ids) { sender ->
+                        deleteLauncher.launch(IntentSenderRequest.Builder(sender).build())
+                    }
                     selectedTracks = emptySet()
-                    showDeleteConfirm = false 
+                    pendingDelete = null
                 }) { Text("Delete", color = MaterialTheme.colorScheme.error) }
             },
             dismissButton = {
-                TextButton(onClick = { showDeleteConfirm = false }) { Text("Cancel") }
+                TextButton(onClick = { pendingDelete = null }) { Text("Cancel") }
             }
         )
     }
@@ -142,7 +162,7 @@ fun LibraryScreen(
                 TextButton(onClick = { trackToAdd = tracks.filter { selectedTracks.contains(it.id) } }) {
                     Text("Add to Playlist", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
                 }
-                TextButton(onClick = { showDeleteConfirm = true }) {
+                TextButton(onClick = { pendingDelete = selectedTracks.toList() }) {
                     Text("Delete", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.Bold)
                 }
             }
@@ -246,15 +266,14 @@ fun LibraryScreen(
                                     viewModel.playTrack(track, queue = filteredTracks)
                                 }
                             },
-                            onLongClick = {
-                                if (!isSelectionMode) {
-                                    selectedTracks = setOf(track.id)
-                                }
-                            },
                             isSelected = selectedTracks.contains(track.id),
                             isSelectionMode = isSelectionMode,
                             onAddToPlaylist = { trackToAdd = listOf(track) },
-                            onEditTags = { trackToEdit = track }
+                            onEditTags = { trackToEdit = track },
+                            onPlayNext = { viewModel.playNext(listOf(track)) },
+                            onAddToQueue = { viewModel.addToQueue(listOf(track)) },
+                            onSelect = { selectedTracks = setOf(track.id) },
+                            onDelete = { pendingDelete = listOf(track.id) }
                         )
                         }
                     }
@@ -269,14 +288,23 @@ fun LibraryScreen(
 fun LibraryTrackItem(
     track: AudioTrack, 
     onClick: () -> Unit,
-    onLongClick: () -> Unit = {},
     isSelected: Boolean = false,
     isSelectionMode: Boolean = false,
     onAddToPlaylist: () -> Unit = {},
     onEditTags: () -> Unit = {},
-    onRemoveFromPlaylist: (() -> Unit)? = null
+    onRemoveFromPlaylist: (() -> Unit)? = null,
+    onPlayNext: (() -> Unit)? = null,
+    onAddToQueue: (() -> Unit)? = null,
+    onSelect: (() -> Unit)? = null,
+    onDelete: (() -> Unit)? = null
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
+    var showDetails by remember { mutableStateOf(false) }
+    val haptics = LocalHapticFeedback.current
+
+    if (showDetails) {
+        TrackDetailsDialog(track) { showDetails = false }
+    }
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -285,7 +313,15 @@ fun LibraryTrackItem(
             .background(if (isSelected) MaterialTheme.colorScheme.primary.copy(alpha = 0.2f) else Color.Transparent)
             .combinedClickable(
                 onClick = onClick,
-                onLongClick = onLongClick
+                onLongClickLabel = "Show options",
+                onLongClick = {
+                    // Long-press opens the context menu; the overflow button is the
+                    // equivalent for users who cannot long-press.
+                    if (!isSelectionMode) {
+                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                        menuExpanded = true
+                    }
+                }
             )
             .padding(12.dp)
             .semantics { contentDescription = "Play ${track.title} by ${track.artist}" },
@@ -331,14 +367,26 @@ fun LibraryTrackItem(
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
             Box {
-                IconButton(onClick = { menuExpanded = true }, modifier = Modifier.size(24.dp)) {
-                    Icon(Icons.Filled.MoreVert, contentDescription = "Options", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                IconButton(onClick = { menuExpanded = true }, modifier = Modifier.size(40.dp)) {
+                    Icon(Icons.Filled.MoreVert, contentDescription = "Options for ${track.title}", tint = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 DropdownMenu(
                     expanded = menuExpanded,
                     onDismissRequest = { menuExpanded = false },
                     modifier = Modifier.background(MaterialTheme.colorScheme.surface)
                 ) {
+                    if (onPlayNext != null) {
+                        DropdownMenuItem(
+                            text = { Text("Play Next") },
+                            onClick = { menuExpanded = false; onPlayNext() }
+                        )
+                    }
+                    if (onAddToQueue != null) {
+                        DropdownMenuItem(
+                            text = { Text("Add to Queue") },
+                            onClick = { menuExpanded = false; onAddToQueue() }
+                        )
+                    }
                     DropdownMenuItem(
                         text = { Text("Add to Playlist") }, 
                         onClick = { menuExpanded = false; onAddToPlaylist() }
@@ -353,10 +401,43 @@ fun LibraryTrackItem(
                             onClick = { menuExpanded = false; onRemoveFromPlaylist() }
                         )
                     }
+                    if (onSelect != null) {
+                        DropdownMenuItem(
+                            text = { Text("Select") },
+                            onClick = { menuExpanded = false; onSelect() }
+                        )
+                    }
+                    DropdownMenuItem(
+                        text = { Text("View Details") },
+                        onClick = { menuExpanded = false; showDetails = true }
+                    )
+                    if (onDelete != null) {
+                        DropdownMenuItem(
+                            text = { Text("Delete", color = MaterialTheme.colorScheme.error) },
+                            onClick = { menuExpanded = false; onDelete() }
+                        )
+                    }
                 }
             }
         }
     }
+}
+
+@Composable
+private fun TrackDetailsDialog(track: AudioTrack, onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(track.title, maxLines = 2) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("Artist: ${track.artist}")
+                Text("Album: ${track.album}")
+                Text("Duration: ${formatDuration(track.durationMs)}")
+                if (track.folderPath.isNotBlank()) Text("Folder: ${track.folderPath}")
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Close") } }
+    )
 }
 
 private fun formatDuration(ms: Long): String {

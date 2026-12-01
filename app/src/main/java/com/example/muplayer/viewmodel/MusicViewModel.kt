@@ -2,11 +2,16 @@ package com.example.muplayer.viewmodel
 
 import android.app.Application
 import android.content.ComponentName
+import android.content.IntentSender
+import android.os.Build
+import android.provider.MediaStore
+import android.widget.Toast
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
+import androidx.media3.common.Timeline
 import androidx.media3.common.C
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
@@ -26,7 +31,9 @@ import com.example.muplayer.repository.MusicRepository
 import com.example.muplayer.repository.StatisticsRepository
 import com.example.muplayer.repository.TrackTagsData
 import com.example.muplayer.service.PlaybackService
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
@@ -272,11 +279,18 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         }
         
         viewModelScope.launch {
+            var savedTrackId = -1L
+            var savedPositionMs = -1L
             while (true) {
                 if (_isPlaying.value) updateProgress()
                 val current = _currentTrack.value
-                if (current != null && playbackPrefs.getBoolean("resume_last", true)) {
-                    playbackPrefs.edit().putLong("last_track_id", current.id).putLong("last_position_ms", _progress.value).apply()
+                // Only touch storage when something changed (no disk writes while paused).
+                if (current != null && (current.id != savedTrackId || _progress.value != savedPositionMs) &&
+                    playbackPrefs.getBoolean("resume_last", true)
+                ) {
+                    savedTrackId = current.id
+                    savedPositionMs = _progress.value
+                    playbackPrefs.edit().putLong("last_track_id", savedTrackId).putLong("last_position_ms", savedPositionMs).apply()
                 }
                 kotlinx.coroutines.delay(500L)
             }
@@ -287,6 +301,10 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val allTracks = musicRepository.getAllTracks()
             _tracks.value = allTracks
+            // The service may already be playing (Activity recreated): resolve the
+            // current media item against the freshly loaded library.
+            updateCurrentTrack()
+            syncQueueFromController()
         }
     }
 
@@ -309,6 +327,13 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             mediaController = mediaControllerFuture?.get()
             mediaController?.addListener(playerListener)
             _appVolume.value = mediaController?.volume ?: 1f
+            // Reconnecting to a live session: pick up what it is already doing.
+            mediaController?.let {
+                _repeatMode.value = it.repeatMode
+                _shuffleModeEnabled.value = it.shuffleModeEnabled
+            }
+            updateCurrentTrack()
+            syncQueueFromController()
             updatePlaybackState()
             restoreLastPlayback()
         }, MoreExecutors.directExecutor())
@@ -335,6 +360,10 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             _shuffleModeEnabled.value = shuffleModeEnabled
         }
 
+        override fun onTimelineChanged(timeline: Timeline, reason: Int) {
+            syncQueueFromController()
+        }
+
         override fun onVolumeChanged(volume: Float) {
             // Intentionally ignored so the volume slider doesn't jump
             // during automatic crossfade animations
@@ -342,17 +371,106 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun updateCurrentTrack() {
-        val currentMediaId = mediaController?.currentMediaItem?.mediaId
-        if (currentMediaId != null) {
-            val id = currentMediaId.toLongOrNull()
-            _currentTrack.value = _tracks.value.find { it.id == id }
-            _duration.value = mediaController?.duration?.coerceAtLeast(0L) ?: 0L
+        val controller = mediaController
+        val currentMediaItem = controller?.currentMediaItem
+        val id = currentMediaItem?.mediaId?.toLongOrNull()
+
+        // Always reconcile, including "nothing playing", so the Mini Player is never stale.
+        _currentTrack.value = id?.let { trackId -> _tracks.value.find { it.id == trackId } }
+
+        if (controller == null || id == null) {
+            _duration.value = 0L
+            _progress.value = 0L
+            _lyrics.value = null
             _lyricsOffsetMs.value = 0L
-            
-            viewModelScope.launch {
-                _lyrics.value = id?.let { lyricsRepository.getLyrics(it) }
+            return
+        }
+
+        _duration.value = controller.duration.coerceAtLeast(0L)
+        _progress.value = controller.currentPosition.coerceAtLeast(0L)
+        _lyricsOffsetMs.value = 0L
+
+        viewModelScope.launch {
+            _lyrics.value = lyricsRepository.getLyrics(id)
+        }
+    }
+
+    private fun syncQueueFromController() {
+        val controller = mediaController ?: return
+        val byId = _tracks.value.associateBy { it.id }
+        val queue = (0 until controller.mediaItemCount).mapNotNull { index ->
+            byId[controller.getMediaItemAt(index).mediaId.toLongOrNull()]
+        }.distinctBy { it.id }
+        _currentQueue.value = queue
+        if (queue.isNotEmpty() && playbackPrefs.getBoolean("remember_queue", true)) {
+            playbackPrefs.edit().putString("queue_track_ids", queue.joinToString(",") { it.id.toString() }).apply()
+        }
+    }
+
+    private fun AudioTrack.toMediaItem(): MediaItem = MediaItem.Builder()
+        .setMediaId(id.toString())
+        .setUri(uri)
+        .setMediaMetadata(
+            MediaMetadata.Builder()
+                .setTitle(title)
+                .setArtist(artist)
+                .setAlbumTitle(album)
+                .setArtworkUri(albumArtUri)
+                .build()
+        )
+        .build()
+
+    private fun toast(message: String) {
+        Toast.makeText(getApplication<Application>(), message, Toast.LENGTH_SHORT).show()
+    }
+
+    /** Play [tracks] from the start, or from a random track with shuffle turned on. */
+    fun playTracks(tracks: List<AudioTrack>, shuffle: Boolean = false) {
+        if (tracks.isEmpty()) return
+        if (shuffle) mediaController?.shuffleModeEnabled = true
+        playTrack(if (shuffle) tracks.random() else tracks.first(), tracks)
+    }
+
+    fun playNext(tracks: List<AudioTrack>) {
+        if (insertIntoQueue(tracks, playNext = true)) toast("Will play next")
+    }
+
+    fun addToQueue(tracks: List<AudioTrack>) {
+        if (insertIntoQueue(tracks, playNext = false)) toast("Added to queue")
+    }
+
+    /**
+     * Inserts [tracks] after the current item (or at the end). Existing copies are moved
+     * rather than duplicated, and the playing item is never touched. With shuffle on,
+     * ExoPlayer decides where inserted items land in the shuffled order.
+     */
+    private fun insertIntoQueue(tracks: List<AudioTrack>, playNext: Boolean): Boolean {
+        val controller = mediaController ?: return false
+        if (tracks.isEmpty()) return false
+        if (controller.mediaItemCount == 0) {
+            playTracks(tracks)
+            return false
+        }
+        val currentIndex = controller.currentMediaItemIndex
+        val currentId = controller.currentMediaItem?.mediaId
+        val incoming = tracks.filter { it.id.toString() != currentId }.distinctBy { it.id }
+        if (incoming.isEmpty()) {
+            toast("Already playing")
+            return false
+        }
+        val ids = incoming.map { it.id.toString() }.toSet()
+        var count = controller.mediaItemCount
+        var current = currentIndex
+        for (i in count - 1 downTo 0) {
+            if (i != currentIndex && controller.getMediaItemAt(i).mediaId in ids) {
+                controller.removeMediaItem(i)
+                count--
+                if (i < currentIndex) current--
             }
         }
+        val index = if (playNext) (current + 1).coerceIn(0, count) else count
+        controller.addMediaItems(index, incoming.map { it.toMediaItem() })
+        return true
     }
 
     private fun updatePlaybackState() {
@@ -411,6 +529,12 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 .ifEmpty { allTracks.filter { it.id == savedTrackId } }
             val trackIndex = queue.indexOfFirst { it.id == savedTrackId }.coerceAtLeast(0)
             val controller = mediaController ?: return@launch
+            // Never replace a queue that is already loaded (service kept playing, or the
+            // user started something while the library was loading).
+            if (controller.mediaItemCount > 0) {
+                updateCurrentTrack()
+                return@launch
+            }
             if (queue.isNotEmpty()) {
                 val items = queue.map { track ->
                     MediaItem.Builder()
@@ -438,7 +562,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun skipToPrevious() {
-        mediaController?.seekToPreviousMediaItem()
+        // Restarts the current track when it has played a few seconds, like other players.
+        mediaController?.seekToPrevious()
     }
 
     fun seekTo(positionMs: Long) {
@@ -459,27 +584,56 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun deleteTracks(trackIds: List<Long>) {
-        viewModelScope.launch {
+    private var pendingDeleteIds: List<Long> = emptyList()
+
+    /**
+     * Deletes audio files. On Android 11+ the system must confirm the request:
+     * [onConfirmationNeeded] receives the IntentSender to launch, and the caller reports
+     * the outcome through [onDeleteConfirmed]. Older versions delete directly.
+     */
+    fun deleteTracks(trackIds: List<Long>, onConfirmationNeeded: (IntentSender) -> Unit) {
+        val resolver = getApplication<Application>().contentResolver
+        val toDelete = _tracks.value.filter { it.id in trackIds }
+        if (toDelete.isEmpty()) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             try {
-                val context = getApplication<Application>()
-                var deletedCount = 0
-                val tracksToDelete = _tracks.value.filter { trackIds.contains(it.id) }
-                for (track in tracksToDelete) {
-                    try {
-                        val deleted = context.contentResolver.delete(track.uri, null, null)
-                        if (deleted > 0) deletedCount++
-                    } catch (e: SecurityException) {
-                        // May require scoped storage intent on Android 10+
-                    }
-                }
-                if (deletedCount > 0) {
-                    loadLibrary()
-                }
+                val sender = MediaStore.createDeleteRequest(resolver, toDelete.map { it.uri }).intentSender
+                pendingDeleteIds = toDelete.map { it.id }
+                onConfirmationNeeded(sender)
             } catch (e: Exception) {
-                e.printStackTrace()
+                toast("Could not request deletion")
+            }
+            return
+        }
+        viewModelScope.launch {
+            val deleted = withContext(Dispatchers.IO) {
+                toDelete.filter { track ->
+                    try {
+                        resolver.delete(track.uri, null, null) > 0
+                    } catch (e: SecurityException) {
+                        false
+                    }
+                }.map { it.id }
+            }
+            if (deleted.isEmpty()) toast("Could not delete the selected tracks") else onTracksRemoved(deleted)
+        }
+    }
+
+    fun onDeleteConfirmed(granted: Boolean) {
+        val ids = pendingDeleteIds
+        pendingDeleteIds = emptyList()
+        if (granted && ids.isNotEmpty()) onTracksRemoved(ids) else toast("Nothing was deleted")
+    }
+
+    private fun onTracksRemoved(ids: List<Long>) {
+        val idStrings = ids.map { it.toString() }.toSet()
+        mediaController?.let { controller ->
+            for (i in controller.mediaItemCount - 1 downTo 0) {
+                if (controller.getMediaItemAt(i).mediaId in idStrings) controller.removeMediaItem(i)
             }
         }
+        toast(if (ids.size == 1) "Deleted 1 track" else "Deleted ${ids.size} tracks")
+        loadLibrary()
     }
 
     fun setAppVolume(volume: Float) {
