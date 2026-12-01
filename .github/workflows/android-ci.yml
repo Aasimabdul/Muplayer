@@ -2,9 +2,11 @@ name: Android CI
 
 on:
   pull_request:
+  workflow_dispatch:
   push:
     branches:
       - main
+      - claude/ecosystem-audit-v4
 
 permissions:
   contents: read
@@ -31,3 +33,6 @@ jobs:
 
       - name: Run unit tests and build debug APK
         run: bash ./gradlew testDebugUnitTest assembleDebug
+
+      - name: Run Android lint
+        run: bash ./gradlew lintDebug
