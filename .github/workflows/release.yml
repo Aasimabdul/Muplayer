@@ -79,14 +79,42 @@ jobs:
           TAG_NAME: ${{ steps.release-check.outputs.tag_name }}
           TAG_EXISTS: ${{ steps.release-check.outputs.tag_exists }}
         run: |
+          upload_if_missing() {
+            if gh release view "$TAG_NAME" --json assets --jq '.assets[].name' | grep -Fxq "MuPlayer_V.6.1.0.apk"; then
+              echo "Release $TAG_NAME already contains MuPlayer_V.6.1.0.apk; leaving it unchanged."
+            else
+              echo "Release $TAG_NAME exists but the APK asset is missing; uploading it."
+              gh release upload "$TAG_NAME" MuPlayer_V.6.1.0.apk
+            fi
+          }
+
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            # Another run may have created the release after the preflight check.
+            upload_if_missing
+            exit 0
+          fi
+
           if [[ "$TAG_EXISTS" == "true" ]]; then
-            gh release create "$TAG_NAME" MuPlayer_V.6.1.0.apk \
+            if gh release create "$TAG_NAME" MuPlayer_V.6.1.0.apk \
               --verify-tag \
               --title "MuPlayer $TAG_NAME" \
-              --notes-file release_notes.md
+              --notes-file release_notes.md; then
+              exit 0
+            fi
           else
-            gh release create "$TAG_NAME" MuPlayer_V.6.1.0.apk \
+            if gh release create "$TAG_NAME" MuPlayer_V.6.1.0.apk \
               --target "$GITHUB_SHA" \
               --title "MuPlayer $TAG_NAME" \
-              --notes-file release_notes.md
+              --notes-file release_notes.md; then
+              exit 0
+            fi
+          fi
+
+          # Recover only when a concurrent run created the same release. Preserve
+          # the original failure if the release still cannot be found.
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            upload_if_missing
+          else
+            echo "Release creation failed and $TAG_NAME does not exist." >&2
+            exit 1
           fi
